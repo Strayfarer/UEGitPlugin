@@ -62,28 +62,11 @@ bool FGitConnectWorker::Execute(FGitSourceControlCommand& InCommand)
 		return false;
 	}
 
-	// Get default branch: git remote show
-	
-	TArray<FString> Parameters {
-		TEXT("-h"), // Only limit to branches
-		TEXT("-q") // Skip printing out remote URL, we don't use it
-	};
-	
-	// Check if remote matches our refs.
-	// Could be useful in the future, but all we want to know right now is if connection is up.
-	// Parameters.Add("--exit-code");
-	TArray<FString> InfoMessages;
-	TArray<FString> ErrorMessages;
-	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("ls-remote"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
-	if (!InCommand.bCommandSuccessful)
-	{
-		const FText& NotFound = LOCTEXT("GitRemoteFailed", "Failed Git remote connection. Ensure your repo is initialized, and check your connection to the Git host.");
-		InCommand.ResultInfo.ErrorMessages.Add(NotFound.ToString());
-		Operation->SetErrorText(NotFound);
-	}
-
-	// TODO: always return true, and enter an offline mode if could not connect to remote
-	return InCommand.bCommandSuccessful;
+	// Connecting a Git provider is local: Git has no persistent connection to establish.
+	// Remote probes invoke Git Credential Manager and can show an authentication window during
+	// ordinary Editor startup. Explicit fetch, pull, and push operations still report remote errors.
+	InCommand.bCommandSuccessful = true;
+	return true;
 }
 
 bool FGitConnectWorker::UpdateStates() const
