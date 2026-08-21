@@ -93,7 +93,7 @@ void FGitSourceControlProvider::CheckGitAvailability()
 void FGitSourceControlProvider::UpdateSettings()
 {
 	const FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
-	bUsingGitLfsLocking = GitSourceControl.AccessSettings().IsUsingGitLfsLocking();
+	bUsingGitLfsLocking = GitSourceControl.AccessSettings().IsUsingGitLfsLocking() && !bIsGitLfsLockingUnavailable;
 	LockUser = GitSourceControl.AccessSettings().GetLfsUserName();
 }
 
@@ -163,7 +163,12 @@ void FGitSourceControlProvider::CheckRepositoryStatus()
 				if (!GitSourceControlUtils::IsFileLFSLockable(".umap")
 					|| !GitSourceControlUtils::IsFileLFSLockable(".uasset"))
 				{
-					UE_LOG(LogSourceControl, Error, TEXT("Git LFS Locking is disabled. Files .uasset or .umap are not lockable. Make sure your .gitattributes is setting lockable attributes for .uasset or .umap at the root of the git repository."));
+					if (!bHasWarnedAboutGitLfsLocking)
+					{
+						UE_LOG(LogSourceControl, Warning, TEXT("Git LFS locking is enabled in settings but .uasset and .umap are not lockable. Add lockable Git LFS rules to the repository-root .gitattributes, then restart the Editor. Lock queries are disabled for this Editor session."));
+						bHasWarnedAboutGitLfsLocking = true;
+					}
+					bIsGitLfsLockingUnavailable = true;
 					bUsingGitLfsLocking = false;
 				}
 				else

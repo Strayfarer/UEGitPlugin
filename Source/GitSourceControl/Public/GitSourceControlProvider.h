@@ -238,6 +238,12 @@ private:
 	/** Is LFS locking enabled? */
 	bool bUsingGitLfsLocking = false;
 
+	/** Is LFS locking unavailable because this Editor session found no lockable Unreal asset attributes? */
+	bool bIsGitLfsLockingUnavailable = false;
+
+	/** Has this Editor session already reported the missing LFS locking configuration? */
+	bool bHasWarnedAboutGitLfsLocking = false;
+
 	FString PathToGitBinary;
 
 	FString LockUser;

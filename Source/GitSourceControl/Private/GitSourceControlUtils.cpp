@@ -19,7 +19,6 @@
 #endif
 
 #include "HAL/PlatformProcess.h"
-#include "Interfaces/IPluginManager.h"
 #include "ISourceControlModule.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
@@ -838,41 +837,12 @@ bool RunCommand(const FString& InCommand, const FString& InPathToGitBinary, cons
 	return bResult;
 }
 
-#ifndef GIT_USE_CUSTOM_LFS
-#define GIT_USE_CUSTOM_LFS 1
-#endif
-
 bool RunLFSCommand(const FString& InCommand, const FString& InRepositoryRoot, const FString& GitBinaryFallback, const TArray<FString>& InParameters, const TArray<FString>& InFiles,
 				   TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
 {
-	FString Command = InCommand;
-#if GIT_USE_CUSTOM_LFS
-	FString BaseDir = IPluginManager::Get().FindPlugin("GitSourceControl")->GetBaseDir();
-#if PLATFORM_WINDOWS
-	FString LFSLockBinary = FString::Printf(TEXT("%s/git-lfs.exe"), *BaseDir);
-#elif PLATFORM_MAC
-#if ENGINE_MAJOR_VERSION >= 5
-#if PLATFORM_MAC_ARM64
-	FString LFSLockBinary = FString::Printf(TEXT("%s/git-lfs-mac-arm64"), *BaseDir);
-#else
-	FString LFSLockBinary = FString::Printf(TEXT("%s/git-lfs-mac-amd64"), *BaseDir);
-#endif
-#else
-	FString LFSLockBinary = FString::Printf(TEXT("%s/git-lfs-mac-amd64"), *BaseDir);
-#endif
-#elif PLATFORM_LINUX
-	FString LFSLockBinary = FString::Printf(TEXT("%s/git-lfs"), *BaseDir);
-#else
-	ensureMsgf(false, TEXT("Unhandled platform for LFS binary!"));
-	const FString& LFSLockBinary = GitBinaryFallback;
-	Command = TEXT("lfs ") + Command;
-#endif
-#else
-	const FString& LFSLockBinary = GitBinaryFallback;
-	Command = TEXT("lfs ") + Command;
-#endif
-
-	return GitSourceControlUtils::RunCommand(Command, LFSLockBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages);
+	// Use Git LFS installed alongside configured Git. Embedded LFS binaries drift from Git Credential
+	// Manager and can repeatedly prompt despite credentials cached by the user's Git installation.
+	return GitSourceControlUtils::RunCommand(TEXT("lfs ") + InCommand, GitBinaryFallback, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages);
 }
 
 // Run a Git "commit" command by batches
@@ -1572,6 +1542,12 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 
 const FTimespan CacheLimit = FTimespan::FromSeconds(30);
 
+namespace
+{
+	FCriticalSection GitLfsLocksQueryCriticalSection;
+	bool bIsGitLfsLocksQueryInProgress{false};
+}
+
 bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallback, TArray<FString>& OutErrorMessages, TMap<FString, FString>& OutLocks, bool bInvalidateCache)
 {
 	// You may ask, why are we ignoring state cache, and instead maintaining our own lock cache?
@@ -1583,82 +1559,107 @@ bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallba
 	// when we can easily maintain this cache here. So, we are really emulating an internal Git LFS locks cache
 	// call, which gets fed into the state cache, rather than reimplementing the state cache :)
 	const FDateTime CurrentTime = FDateTime::Now();
-	bool bCacheExpired = bInvalidateCache;
-	if (!bInvalidateCache)
 	{
-		const FTimespan CacheTimeElapsed = CurrentTime - FGitLockedFilesCache::LastUpdated;
-		bCacheExpired = CacheTimeElapsed > CacheLimit;
-	}
-	bool bResult = false;
-	if (bCacheExpired)
-	{
-		// Our cache expired, or they asked us to expire cache. Query locks directly from the remote server.
-		TArray<FString> ErrorMessages;
-		TArray<FString> Results;
-		bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(),
-								Results, OutErrorMessages);
-		if (bResult)
+		FScopeLock Lock(&GitLfsLocksQueryCriticalSection);
+		if (bIsGitLfsLocksQueryInProgress)
 		{
-			for (const FString& Result : Results)
-			{
-				FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
+			// A credential prompt can keep a remote query alive. Reuse the last known state
+			// instead of starting another prompt from every status refresh.
+			OutLocks = FGitLockedFilesCache::GetLockedFiles();
+			return true;
+		}
+
+		bool bCacheExpired = bInvalidateCache;
+		if (!bInvalidateCache)
+		{
+			const FTimespan CacheTimeElapsed = CurrentTime - FGitLockedFilesCache::LastUpdated;
+			bCacheExpired = CacheTimeElapsed > CacheLimit;
+		}
+		if (!bCacheExpired)
+		{
+			OutLocks = FGitLockedFilesCache::GetLockedFiles();
+			return true;
+		}
+
+		bIsGitLfsLocksQueryInProgress = true;
+	}
+
+	bool bResult = false;
+	// Our cache expired, or they asked us to expire cache. Query locks directly from the remote server.
+	TArray<FString> ErrorMessages;
+	TArray<FString> Results;
+	bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(),
+						Results, OutErrorMessages);
+	if (bResult)
+	{
+		for (const FString& Result : Results)
+		{
+			FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
 #if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
-				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
+			UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
 #endif
+			OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
+		}
+		FScopeLock Lock(&GitLfsLocksQueryCriticalSection);
+		FGitLockedFilesCache::LastUpdated = CurrentTime;
+		FGitLockedFilesCache::SetLockedFiles(OutLocks);
+		bIsGitLfsLocksQueryInProgress = false;
+		return true;
+	}
+	// We tried to invalidate the UE cache, but we failed for some reason. Try updating lock state from LFS cache.
+	// Get the last known state of remote locks
+	TArray<FString> Params;
+	Params.Add(TEXT("--cached"));
+
+	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
+	if (!GitSourceControl)
+	{
+		bResult = false;
+	}
+	else
+	{
+		FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
+		const FString& LockUser = Provider.GetLockUser();
+
+		Results.Reset();
+		bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Params, FGitSourceControlModule::GetEmptyStringArray(), Results, OutErrorMessages);
+		for (const FString& Result : Results)
+		{
+			FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
+#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
+			UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
+#endif
+			// Only update remote locks
+			if (LockFile.LockUser != LockUser)
+			{
 				OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
 			}
-			FGitLockedFilesCache::LastUpdated = CurrentTime;
-			FGitLockedFilesCache::SetLockedFiles(OutLocks);
-			return bResult;
 		}
-		// We tried to invalidate the UE cache, but we failed for some reason. Try updating lock state from LFS cache.
-		// Get the last known state of remote locks
-		TArray<FString> Params;
-		Params.Add(TEXT("--cached"));
+		// Get the latest local state of our own locks
+		Params.Reset(1);
+		Params.Add(TEXT("--local"));
 
-		FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
-		if (!GitSourceControl)
+		Results.Reset();
+		bResult &= RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Params, FGitSourceControlModule::GetEmptyStringArray(), Results, OutErrorMessages);
+		for (const FString& Result : Results)
 		{
-			bResult = false;
-		}
-		else
-		{
-			FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-			const FString& LockUser = Provider.GetLockUser();
-
-			Results.Reset();
-			bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Params, FGitSourceControlModule::GetEmptyStringArray(), Results, OutErrorMessages);
-			for (const FString& Result : Results)
-			{
-				FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
+			FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
 	#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
-				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
+			UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
 	#endif
-				// Only update remote locks
-				if (LockFile.LockUser != LockUser)
-				{
-					OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
-				}
-			}
-			// Get the latest local state of our own locks
-			Params.Reset(1);
-			Params.Add(TEXT("--local"));
-
-			Results.Reset();
-			bResult &= RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Params, FGitSourceControlModule::GetEmptyStringArray(), Results, OutErrorMessages);
-			for (const FString& Result : Results)
+			// Only update local locks
+			if (LockFile.LockUser == LockUser)
 			{
-				FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
-	#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
-				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
-	#endif
-				// Only update local locks
-				if (LockFile.LockUser == LockUser)
-				{
-					OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
-				}
+				OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
 			}
 		}
+	}
+	{
+		FScopeLock Lock(&GitLfsLocksQueryCriticalSection);
+		// Failed remote queries must still refresh the cache timestamp, otherwise every
+		// Content Browser status update launches another credential prompt.
+		FGitLockedFilesCache::LastUpdated = CurrentTime;
+		bIsGitLfsLocksQueryInProgress = false;
 	}
 	if (!bResult)
 	{
