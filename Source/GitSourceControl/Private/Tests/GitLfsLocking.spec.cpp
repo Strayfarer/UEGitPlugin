@@ -15,12 +15,19 @@ bool FGitLfsRestartSafeRevertSpec::RunTest(const FString& Parameters)
 	Files.Add(OtherFile);
 	Files.Add(UnlockedFile);
 
+	TSet<FString> OwnedLocks;
+	OwnedLocks.Add(OwnedFile);
 	TMap<FString, FString> RemoteLocks;
 	RemoteLocks.Add(OwnedFile, TEXT("Gregor"));
 	RemoteLocks.Add(OtherFile, TEXT("ArtistB"));
 
+	TestFalse(TEXT("Configured Git display name intentionally differs from Gitea username"), FString(TEXT("Gregor Sönnichsen")).Equals(RemoteLocks[OwnedFile]));
+	TestEqual(TEXT("Local LFS ownership wins over mismatched display username"), GitSourceControlUtils::GetLockState(OwnedFile, RemoteLocks, OwnedLocks), ELockState::Locked);
+	TestEqual(TEXT("Other user's lock remains foreign"), GitSourceControlUtils::GetLockState(OtherFile, RemoteLocks, OwnedLocks), ELockState::LockedOther);
+	TestEqual(TEXT("Unlocked file remains unlocked"), GitSourceControlUtils::GetLockState(UnlockedFile, RemoteLocks, OwnedLocks), ELockState::NotLocked);
+
 	TArray<FString> FilesToUnlock;
-	GitSourceControlUtils::GetOwnedLockedFiles(Files, RemoteLocks, TEXT("Gregor"), FilesToUnlock);
+	GitSourceControlUtils::GetOwnedLockedFiles(Files, OwnedLocks, FilesToUnlock);
 
 	if (TestEqual(TEXT("Only current user's remote lock is selected after state-cache loss"), FilesToUnlock.Num(), 1))
 	{

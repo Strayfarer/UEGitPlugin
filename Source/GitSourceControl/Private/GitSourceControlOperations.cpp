@@ -582,8 +582,7 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 			TMap<FString, FString> RemoteLocks;
 			if (GitSourceControlUtils::GetAllLocks(InCommand.PathToGitRoot, InCommand.PathToGitBinary, LockQueryErrors, RemoteLocks, true))
 			{
-				const FString& LockUser = FGitSourceControlModule::Get().GetProvider().GetLockUser();
-				GitSourceControlUtils::GetOwnedLockedFiles(OtherThanAddedExistingFiles, RemoteLocks, LockUser, LockedFiles);
+				GitSourceControlUtils::GetOwnedLockedFiles(OtherThanAddedExistingFiles, FGitLockedFilesCache::GetOwnedLockedFiles(), LockedFiles);
 			}
 			else
 			{

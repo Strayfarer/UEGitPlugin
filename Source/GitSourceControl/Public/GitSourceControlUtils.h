@@ -45,14 +45,20 @@ public:
 	static FDateTime LastUpdated;
 
  static const TMap<FString, FString>& GetLockedFiles() { return LockedFiles; }
- static void SetLockedFiles(const TMap<FString, FString>& newLocks);
+ static const TSet<FString>& GetOwnedLockedFiles() { return OwnedLockedFiles; }
+ static bool IsLockOwned(const FString& filePath) { return OwnedLockedFiles.Contains(filePath); }
+ static void SetLockedFiles(const TMap<FString, FString>& newLocks, const TSet<FString>& newOwnedLocks);
  static void AddLockedFile(const FString& filePath, const FString& lockUser);
  static void RemoveLockedFile(const FString& filePath);
+ static bool HasResolvedLockOwnership() { return bHasResolvedLockOwnership; }
+ static void SetHasResolvedLockOwnership(bool bResolved) { bHasResolvedLockOwnership = bResolved; }
 
 private:
- static void OnFileLockChanged(const FString& filePath, const FString& lockUser, bool locked);
+ static void OnOwnedFileLockChanged(const FString& filePath, bool locked);
  // update local read/write state when our own lock statuses change
 	static TMap<FString, FString> LockedFiles;
+	static TSet<FString> OwnedLockedFiles;
+	static bool bHasResolvedLockOwnership;
 };
 
 namespace GitSourceControlUtils
@@ -370,8 +376,11 @@ bool CollectNewStates(const TArray<FString>& InFiles, TMap<const FString, FGitSt
 /** Gets locks from state cache. */
 void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles);
 
-/** Gets current user's locks from a remote-lock snapshot. */
-void GetOwnedLockedFiles(const TArray<FString>& InFiles, const TMap<FString, FString>& InLocks, const FString& InLockUser, TArray<FString>& OutFiles);
+/** Selects current user's locks from an ownership snapshot. */
+void GetOwnedLockedFiles(const TArray<FString>& InFiles, const TSet<FString>& InOwnedLocks, TArray<FString>& OutFiles);
+
+/** Resolves lock state without relying on a configured display username. */
+ELockState::Type GetLockState(const FString& InFile, const TMap<FString, FString>& InLocks, const TSet<FString>& InOwnedLocks);
 
 /**
  * Checks cache for if this file type is lockable

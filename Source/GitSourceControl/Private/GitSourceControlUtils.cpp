@@ -82,48 +82,48 @@ const FString& FGitScopedTempFile::GetFilename() const
 
 FDateTime FGitLockedFilesCache::LastUpdated = FDateTime::MinValue();
 TMap<FString, FString> FGitLockedFilesCache::LockedFiles = TMap<FString, FString>();
+TSet<FString> FGitLockedFilesCache::OwnedLockedFiles = TSet<FString>();
+bool FGitLockedFilesCache::bHasResolvedLockOwnership = false;
 
-void FGitLockedFilesCache::SetLockedFiles(const TMap<FString, FString>& newLocks)
+void FGitLockedFilesCache::SetLockedFiles(const TMap<FString, FString>& newLocks, const TSet<FString>& newOwnedLocks)
 {	
-	for (auto lock : LockedFiles)
+	for (const FString& filePath : OwnedLockedFiles)
 	{
-		if (!newLocks.Contains(lock.Key))
+		if (!newOwnedLocks.Contains(filePath))
 		{
-			OnFileLockChanged(lock.Key, lock.Value, false);
+			OnOwnedFileLockChanged(filePath, false);
 		}
 	}
 	
-	for (auto lock : newLocks)
+	for (const FString& filePath : newOwnedLocks)
 	{		
-		if (!LockedFiles.Contains(lock.Key))
+		if (!OwnedLockedFiles.Contains(filePath))
 		{
-			OnFileLockChanged(lock.Key, lock.Value, true);
+			OnOwnedFileLockChanged(filePath, true);
 		}		
 	}
 
 	LockedFiles = newLocks;
+	OwnedLockedFiles = newOwnedLocks;
 }
 
 void FGitLockedFilesCache::AddLockedFile(const FString& filePath, const FString& lockUser)
 {
 	LockedFiles.Add(filePath, lockUser);
-	OnFileLockChanged(filePath, lockUser, true);
+	OwnedLockedFiles.Add(filePath);
+	OnOwnedFileLockChanged(filePath, true);
 }
 
 void FGitLockedFilesCache::RemoveLockedFile(const FString& filePath)
 {
-	FString user;
-	LockedFiles.RemoveAndCopyValue(filePath, user);
-	OnFileLockChanged(filePath, user, false);
+	LockedFiles.Remove(filePath);
+	OwnedLockedFiles.Remove(filePath);
+	OnOwnedFileLockChanged(filePath, false);
 }
 
-void FGitLockedFilesCache::OnFileLockChanged(const FString& filePath, const FString& lockUser, bool locked)
+void FGitLockedFilesCache::OnOwnedFileLockChanged(const FString& filePath, bool locked)
 {
-	const FString& LfsUserName = FGitSourceControlModule::Get().GetProvider().GetLockUser();
-	if (LfsUserName == lockUser)
-	{
-		FPlatformFileManager::Get().GetPlatformFile().SetReadOnly(*filePath, !locked);		
-	}
+	FPlatformFileManager::Get().GetPlatformFile().SetReadOnly(*filePath, !locked);
 }
 
 namespace GitSourceControlUtils
@@ -1268,14 +1268,6 @@ R  Content/Textures/T_Perlin_Noise_M.uasset -> Content/Textures/T_Perlin_Noise_M
 static void ParseFileStatusResult(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TSet<FString>& InFiles,
 								  const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates)
 {
-	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
-	if (!GitSourceControl)
-	{
-		return;
-	}
-	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-	const FString& LfsUserName = Provider.GetLockUser();
-
 	TMap<FString, FString> LockedFiles;
 	TMap<FString, FString> Results = InResults;
 	bool bCheckedLockedFiles = false;
@@ -1347,17 +1339,11 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 						SourceControlLog.Error(FText::FromString(ErrorMessages[ErrorIndex]));
 					}
 				}
-				if (LockedFiles.Contains(File))
+				const ELockState::Type LockState = GetLockState(File, LockedFiles, FGitLockedFilesCache::GetOwnedLockedFiles());
+				if (LockState != ELockState::NotLocked)
 				{
 					FileState.State.LockUser = LockedFiles[File];
-					if (LfsUserName == FileState.State.LockUser)
-					{
-						FileState.State.LockState = ELockState::Locked;
-					}
-					else
-					{
-						FileState.State.LockState = ELockState::LockedOther;
-					}
+					FileState.State.LockState = LockState;
 				}
 				else
 				{
@@ -1564,6 +1550,7 @@ bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallba
 		bCacheExpired = CacheTimeElapsed > CacheLimit;
 	}
 	bool bResult = false;
+	TSet<FString> OwnedLocks;
 	if (bCacheExpired)
 	{
 		// Our cache expired, or they asked us to expire cache. Query locks directly from the remote server.
@@ -1573,16 +1560,48 @@ bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallba
 								Results, OutErrorMessages);
 		if (bResult)
 		{
+			const FString& ConfiguredLockUser = FGitSourceControlModule::Get().GetProvider().GetLockUser();
 			for (const FString& Result : Results)
 			{
 				FGitLfsLocksParser LockFile(InRepositoryRoot, Result);
 #if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
 				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
 #endif
+				if (LockFile.LockUser.Equals(ConfiguredLockUser, ESearchCase::IgnoreCase))
+				{
+					OwnedLocks.Add(LockFile.LocalFilename);
+				}
 				OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
 			}
+			for (const FString& PreviouslyOwnedLock : FGitLockedFilesCache::GetOwnedLockedFiles())
+			{
+				if (OutLocks.Contains(PreviouslyOwnedLock))
+				{
+					OwnedLocks.Add(PreviouslyOwnedLock);
+				}
+			}
+
+			if (OwnedLocks.Num() > 0)
+			{
+				FGitLockedFilesCache::SetHasResolvedLockOwnership(true);
+			}
+			else if (!FGitLockedFilesCache::HasResolvedLockOwnership() && OutLocks.Num() > 0)
+			{
+				TArray<FString> LocalResults;
+				TArray<FString> LocalParameters;
+				LocalParameters.Add(TEXT("--local"));
+				if (RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, LocalParameters, FGitSourceControlModule::GetEmptyStringArray(), LocalResults, OutErrorMessages))
+				{
+					for (const FString& LocalResult : LocalResults)
+					{
+						FGitLfsLocksParser LocalLock(InRepositoryRoot, LocalResult);
+						OwnedLocks.Add(MoveTemp(LocalLock.LocalFilename));
+					}
+					FGitLockedFilesCache::SetHasResolvedLockOwnership(true);
+				}
+			}
 			FGitLockedFilesCache::LastUpdated = CurrentTime;
-			FGitLockedFilesCache::SetLockedFiles(OutLocks);
+			FGitLockedFilesCache::SetLockedFiles(OutLocks, OwnedLocks);
 			return bResult;
 		}
 		// We tried to invalidate the UE cache, but we failed for some reason. Try updating lock state from LFS cache.
@@ -1597,9 +1616,6 @@ bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallba
 		}
 		else
 		{
-			FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-			const FString& LockUser = Provider.GetLockUser();
-
 			Results.Reset();
 			bResult = RunLFSCommand(TEXT("locks"), InRepositoryRoot, GitBinaryFallback, Params, FGitSourceControlModule::GetEmptyStringArray(), Results, OutErrorMessages);
 			for (const FString& Result : Results)
@@ -1608,11 +1624,7 @@ bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallba
 	#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
 				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
 	#endif
-				// Only update remote locks
-				if (LockFile.LockUser != LockUser)
-				{
-					OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
-				}
+				OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
 			}
 			// Get the latest local state of our own locks
 			Params.Reset(1);
@@ -1626,11 +1638,14 @@ bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallba
 	#if UE_BUILD_DEBUG && GIT_DEBUG_STATUS
 				UE_LOG(LogSourceControl, Log, TEXT("LockedFile(%s, %s)"), *LockFile.LocalFilename, *LockFile.LockUser);
 	#endif
-				// Only update local locks
-				if (LockFile.LockUser == LockUser)
-				{
-					OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
-				}
+				OwnedLocks.Add(LockFile.LocalFilename);
+				OutLocks.Add(MoveTemp(LockFile.LocalFilename), MoveTemp(LockFile.LockUser));
+			}
+			if (bResult)
+			{
+				FGitLockedFilesCache::SetHasResolvedLockOwnership(true);
+				FGitLockedFilesCache::LastUpdated = CurrentTime;
+				FGitLockedFilesCache::SetLockedFiles(OutLocks, OwnedLocks);
 			}
 		}
 	}
@@ -1660,16 +1675,24 @@ void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles)
 	}
 }
 
-void GetOwnedLockedFiles(const TArray<FString>& InFiles, const TMap<FString, FString>& InLocks, const FString& InLockUser, TArray<FString>& OutFiles)
+void GetOwnedLockedFiles(const TArray<FString>& InFiles, const TSet<FString>& InOwnedLocks, TArray<FString>& OutFiles)
 {
 	for (const FString& File : InFiles)
 	{
-		const FString* const LockUser = InLocks.Find(File);
-		if (LockUser && *LockUser == InLockUser)
+		if (InOwnedLocks.Contains(File))
 		{
 			OutFiles.Add(File);
 		}
 	}
+}
+
+ELockState::Type GetLockState(const FString& InFile, const TMap<FString, FString>& InLocks, const TSet<FString>& InOwnedLocks)
+{
+	if (!InLocks.Contains(InFile))
+	{
+		return ELockState::NotLocked;
+	}
+	return InOwnedLocks.Contains(InFile) ? ELockState::Locked : ELockState::LockedOther;
 }
 
 FString GetFullPathFromGitStatus(const FString& Result, const FString& InRepositoryRoot)
