@@ -367,10 +367,11 @@ bool CollectNewStates(const TArray<FString>& InFiles, TMap<const FString, FGitSt
 		 */
 	bool GetAllLocks(const FString& InRepositoryRoot, const FString& GitBinaryFallBack, TArray<FString>& OutErrorMessages, TMap<FString, FString>& OutLocks, bool bInvalidateCache = false);
 
-/**
- * Gets locks from state cache
- */
+/** Gets locks from state cache. */
 void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles);
+
+/** Gets current user's locks from a remote-lock snapshot. */
+void GetOwnedLockedFiles(const TArray<FString>& InFiles, const TMap<FString, FString>& InLocks, const FString& InLockUser, TArray<FString>& OutFiles);
 
 /**
  * Checks cache for if this file type is lockable

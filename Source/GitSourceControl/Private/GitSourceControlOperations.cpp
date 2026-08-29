@@ -576,6 +576,20 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 		// (unlock only locked files, that is, not Added files)
 		TArray<FString> LockedFiles;
 		GitSourceControlUtils::GetLockedFiles(OtherThanAddedExistingFiles, LockedFiles);
+		if (LockedFiles.Num() == 0 && OtherThanAddedExistingFiles.Num() > 0)
+		{
+			TArray<FString> LockQueryErrors;
+			TMap<FString, FString> RemoteLocks;
+			if (GitSourceControlUtils::GetAllLocks(InCommand.PathToGitRoot, InCommand.PathToGitBinary, LockQueryErrors, RemoteLocks, true))
+			{
+				const FString& LockUser = FGitSourceControlModule::Get().GetProvider().GetLockUser();
+				GitSourceControlUtils::GetOwnedLockedFiles(OtherThanAddedExistingFiles, RemoteLocks, LockUser, LockedFiles);
+			}
+			else
+			{
+				InCommand.ResultInfo.ErrorMessages.Append(LockQueryErrors);
+			}
+		}
 		if (LockedFiles.Num() > 0)
 		{
 			const TArray<FString>& RelativeFiles = GitSourceControlUtils::RelativeFilenames(LockedFiles, InCommand.PathToGitRoot);
